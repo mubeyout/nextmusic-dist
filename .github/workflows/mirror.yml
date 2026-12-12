@@ -1,0 +1,63 @@
+name: Mirror release assets
+on:
+  workflow_dispatch:
+    inputs:
+      src_repo:
+        description: 'Source repo (owner/name); must be readable without auth'
+        required: true
+        default: 'mubeyout/nextmusic-release'
+      src_tag:
+        description: 'Source release tag'
+        required: true
+        default: 'v1'
+permissions:
+  contents: write
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Mirror one release (assets only, no source)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SRC: ${{ inputs.src_repo }}
+          TAG: ${{ inputs.src_tag }}
+          DST: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rel=$(gh api "repos/$SRC/releases/tags/$TAG")
+          title=$(echo "$rel" | jq -r '.name // .tag_name')
+          body=$(echo "$rel" | jq -r '.body // ""')
+          pre=$(echo "$rel" | jq -r '.prerelease')
+          args=(--title "$title" --notes "$body")
+          [ "$pre" = "true" ] && args+=(--prerelease)
+          if gh release view "$TAG" -R "$DST" >/dev/null 2>&1; then
+            echo "release $TAG already exists in $DST"
+          else
+            gh release create "$TAG" -R "$DST" "${args[@]}" --target main
+          fi
+          have=$(gh release view "$TAG" -R "$DST" --json assets -q '.assets[].name' | sort)
+          echo "$rel" | jq -r '.assets[] | [.name, (.size|tostring), .browser_download_url] | @tsv' > /tmp/assets.tsv
+          fail=0
+          while IFS=$'\t' read -r name size url; do
+            [ -z "$name" ] && continue
+            if echo "$have" | grep -qxF "$name"; then echo "skip (already have) $name"; continue; fi
+            echo "fetch $name ($size bytes)"
+            rm -f "/tmp/$name"
+            ok=0
+            for i in 1 2 3 4 5; do
+              if curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 -o "/tmp/$name" "$url"; then ok=1; break; fi
+              echo "download retry $i"; sleep 10
+            done
+            got=$(stat -c %s "/tmp/$name" 2>/dev/null || echo 0)
+            if [ "$ok" != "1" ] || [ "$got" != "$size" ]; then echo "SIZE MISMATCH $name got=$got want=$size"; fail=1; rm -f "/tmp/$name"; continue; fi
+            up=0
+            for i in 1 2 3; do
+              if gh release upload "$TAG" "/tmp/$name" -R "$DST" --clobber; then up=1; break; fi
+              echo "upload retry $i"; sleep 15
+            done
+            [ "$up" = "1" ] || { echo "UPLOAD FAILED $name"; fail=1; }
+            rm -f "/tmp/$name"
+          done < /tmp/assets.tsv
+          echo "assets now in $DST/$TAG: $(gh release view "$TAG" -R "$DST" --json assets -q '.assets | length')"
+          [ "$fail" = "0" ]
